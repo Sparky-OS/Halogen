@@ -21,6 +21,26 @@ ANARI_HALOGEN_TYPEFOR_DEFINITION(Halogen::Light *);
 
 namespace Halogen {
 
+namespace {
+
+// LightManager::Builder::global() exists only in the Metaversal Filament fork
+// (v1.71.0.mv.3 and later), not in Google's releases, so the call is compiled
+// in only where the Filament headers in use declare it.
+template<class Builder>
+constexpr bool HasGlobalLights = requires(Builder &builder) {
+    builder.global(true);
+};
+
+template<class Builder>
+Builder &setGlobal(Builder &builder, const bool global)
+{
+    if constexpr (HasGlobalLights<Builder>)
+        builder.global(global);
+    return builder;
+}
+
+}
+
 Light::Light(DeviceState *s, const char *subtype)
     : Object(ANARI_LIGHT, s)
     , mSubtype(subtype ? subtype : "directional")
@@ -48,6 +68,12 @@ void Light::commitParameters()
     // (e.g. a star, or a light nested in a hugely-scaled fabric), which the
     // froxel grid cannot reach. Ignored for directional lights (already global).
     const bool global = getParam<bool>("global", false);
+    if (global && !HasGlobalLights<filament::LightManager::Builder>
+        && mSubtype != "directional"_s)
+        reportMessage(ANARI_SEVERITY_WARNING,
+            "'global' needs the Metaversal Filament fork (v1.71.0.mv.3 or "
+            "later); this build uses Filament without it, so the light is "
+            "culled by distance like any other");
 
     if (mBuilt)
         engine->getLightManager().destroy(mEntity);
@@ -80,12 +106,13 @@ void Light::commitParameters()
         // ANARI intensity for point lights is in W/sr (radiant intensity),
         // which maps to candela (lm/sr). Filament's intensity() for point
         // lights takes lumens, so we use intensityCandela() instead.
-        filament::LightManager::Builder(filament::LightManager::Type::POINT)
-            .position(toFilament(position))
+        filament::LightManager::Builder builder(
+            filament::LightManager::Type::POINT);
+        builder.position(toFilament(position))
             .color(toFilament(color))
             .intensityCandela(finalIntensity)
-            .falloff(falloff)
-            .global(global)
+            .falloff(falloff);
+        setGlobal(builder, global)
             .castShadows(true)
             .build(*engine, mEntity);
     } else if (mSubtype == "spot"_s) {
@@ -125,15 +152,15 @@ void Light::commitParameters()
 
         // ANARI intensity for spot lights is peak radiant intensity in W/sr
         // (candela), so use intensityCandela() not intensity() (which takes lm).
-        filament::LightManager::Builder(
-                filament::LightManager::Type::FOCUSED_SPOT)
-            .position(toFilament(position))
+        filament::LightManager::Builder builder(
+            filament::LightManager::Type::FOCUSED_SPOT);
+        builder.position(toFilament(position))
             .direction(toFilament(direction))
             .color(toFilament(color))
             .intensityCandela(finalIntensity)
             .falloff(falloff)
-            .spotLightCone(innerRad, outerRad)
-            .global(global)
+            .spotLightCone(innerRad, outerRad);
+        setGlobal(builder, global)
             .castShadows(true)
             .build(*engine, mEntity);
     } else {

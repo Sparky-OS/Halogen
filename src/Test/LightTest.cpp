@@ -6,6 +6,8 @@
 
 #include <anari/anari.h>
 
+#include <cstring>
+
 namespace {
 
 struct DeviceFixture {
@@ -32,12 +34,30 @@ struct DeviceFixture {
     }
 };
 
+struct GlobalLightMessages {
+    int errors = 0;
+    int otherWarnings = 0;
+    int forkWarnings = 0;
+};
+
+GlobalLightMessages globalLightMessages;
+
+// The device commits an object's parameters when a frame is rendered or a
+// property is waited for, not in anariCommitParameters().
+void flushCommits(ANARIDevice device, ANARIObject object)
+{
+    int unused = 0;
+    anariGetProperty(device, object, "commitFlush", ANARI_INT32, &unused,
+        sizeof(unused), ANARI_WAIT);
+}
+
 struct LightTest : Corrade::TestSuite::Tester {
     explicit LightTest();
 
     void directionalLight();
     void pointLight();
     void spotLight();
+    void globalLight();
     void pointLightRender();
 };
 
@@ -46,6 +66,7 @@ LightTest::LightTest()
     addTests({&LightTest::directionalLight,
         &LightTest::pointLight,
         &LightTest::spotLight,
+        &LightTest::globalLight,
         &LightTest::pointLightRender});
 }
 
@@ -122,6 +143,64 @@ void LightTest::spotLight()
     anariCommitParameters(f.device, light);
 
     anariRelease(f.device, light);
+}
+
+void LightTest::globalLight()
+{
+    // "global" needs LightManager::Builder::global(), which only the Metaversal
+    // Filament fork has. With it the light is built; without it the device says
+    // so in one warning. Neither case is an error, and a directional light is
+    // already global, so it never warns.
+    globalLightMessages = {};
+    auto statusFunc = [](const void *, ANARIDevice, ANARIObject,
+        ANARIDataType, ANARIStatusSeverity severity, ANARIStatusCode,
+        const char *message) {
+        if (severity <= ANARI_SEVERITY_ERROR)
+            ++globalLightMessages.errors;
+        else if (severity == ANARI_SEVERITY_WARNING) {
+            if (std::strstr(message, "Metaversal Filament fork")) {
+                ++globalLightMessages.forkWarnings;
+                Corrade::Utility::Debug{} << "ANARI:" << message;
+            }
+            else
+                ++globalLightMessages.otherWarnings;
+        }
+    };
+    ANARILibrary library = anariLoadLibrary("halogen", statusFunc);
+    CORRADE_VERIFY(library);
+    ANARIDevice device = anariNewDevice(library, "default");
+    CORRADE_VERIFY(device);
+    anariCommitParameters(device, device);
+
+    const bool global = true;
+    for (const char *subtype : {"point", "spot"}) {
+        ANARILight light = anariNewLight(device, subtype);
+        CORRADE_VERIFY(light);
+        anariSetParameter(device, light, "global", ANARI_BOOL, &global);
+        anariCommitParameters(device, light);
+        flushCommits(device, light);
+        anariRelease(device, light);
+    }
+    const int pointAndSpotForkWarnings = globalLightMessages.forkWarnings;
+    CORRADE_VERIFY(pointAndSpotForkWarnings == 0
+        || pointAndSpotForkWarnings == 2);
+    Corrade::Utility::Debug{} << "global lights: Filament fork warnings:"
+        << pointAndSpotForkWarnings;
+
+    ANARILight directional = anariNewLight(device, "directional");
+    CORRADE_VERIFY(directional);
+    anariSetParameter(device, directional, "global", ANARI_BOOL, &global);
+    anariCommitParameters(device, directional);
+    flushCommits(device, directional);
+    anariRelease(device, directional);
+    CORRADE_COMPARE(globalLightMessages.forkWarnings,
+        pointAndSpotForkWarnings);
+
+    CORRADE_COMPARE(globalLightMessages.errors, 0);
+    CORRADE_COMPARE(globalLightMessages.otherWarnings, 0);
+
+    anariRelease(device, device);
+    anariUnloadLibrary(library);
 }
 
 void LightTest::pointLightRender()
